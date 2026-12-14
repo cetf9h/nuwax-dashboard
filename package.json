@@ -1,0 +1,17 @@
+{
+  "name": "nuwax-dashboard",
+  "version": "1.0.0",
+  "description": "Nuwax 保活控制台：Linux 云电脑保活自愈、电源管理与每日登录积分监控",
+  "main": "server.js",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Alexhang1314520/nuwax-dashboard.git"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
