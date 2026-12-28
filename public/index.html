@@ -173,6 +173,14 @@
       font-size: 12px;
       line-height: 1.65;
     }
+    .cmd-output {
+      margin: 0;
+      min-height: 96px;
+      max-height: 380px;
+      overflow-x: hidden;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
     .log-line { display: flex; gap: 8px; border-bottom: 1px dashed rgba(148, 163, 184, 0.08); padding: 2px 0; }
     .log-ts { color: #64748b; flex-shrink: 0; }
     .log-src { color: #818cf8; flex-shrink: 0; min-width: 78px; }
@@ -203,8 +211,10 @@
         </div>
       </div>
       <div class="top-actions">
+        <select id="top-account-select" style="display:none;width:auto;min-width:170px;max-width:260px" title="切换 Nuwax 账号"></select>
         <span class="badge b-muted" id="top-auth-badge">检测中…</span>
-        <a class="btn btn-ok" id="btn-open-desktop" href="https://agent.nuwax.com" target="_blank" rel="noopener">🚀 打开 Nuwax 云电脑</a>
+        <a class="btn" id="btn-open-console" href="https://agent.nuwax.com/home" target="_blank" rel="noopener" title="打开 Nuwax 会话控制台（需浏览器已登录对应 Nuwax 账号）">🖥️ 打开控制台</a>
+        <a class="btn btn-ok" id="btn-open-desktop" href="/api/keepalive/desktop" target="_blank" rel="noopener" title="自动生成临时访问链接打开 noVNC 云电脑（无需浏览器登录 Nuwax）">🚀 打开云电脑</a>
         <button class="btn" id="btn-refresh">🔄 刷新</button>
         <button class="btn btn-danger" id="btn-logout" style="display:none">退出面板</button>
       </div>
@@ -221,8 +231,12 @@
           <div class="metric"><div class="k">Nuwax 用户</div><div class="v sm" id="auth-user">-</div></div>
           <div class="metric"><div class="k">凭据来源</div><div class="v sm" id="auth-source">-</div></div>
           <div class="metric"><div class="k">有效期</div><div class="v sm" id="auth-exp">-</div></div>
+          <div class="metric"><div class="k">已保存账号</div><div class="v sm" id="auth-accounts">0</div></div>
         </div>
         <div class="hint" id="auth-err" style="color:var(--warn);display:none"></div>
+        <div class="hint">
+          支持保存多个 Nuwax 账号：登录账号或导入 Token 会自动添加并切换；顶部下拉框可随时切换，删除当前账号后会自动切换到下一个。
+        </div>
 
         <div class="tabs">
           <button class="tab active" data-tab="pwd">账号密码登录</button>
@@ -243,9 +257,9 @@
           <div class="row" style="justify-content:space-between">
             <label class="chk"><input type="checkbox" id="in-remember" checked /> 本地加密保存密码（供无验证码时续期/每日重登）</label>
             <div class="row">
-              <button class="btn btn-primary" id="btn-pwd-login">登录获取凭据</button>
+              <button class="btn btn-primary" id="btn-pwd-login">登录并保存账号</button>
               <button class="btn" id="btn-relogin" style="display:none">立即重登</button>
-              <button class="btn btn-danger" id="btn-clear-auth" style="display:none">清除</button>
+              <button class="btn btn-danger" id="btn-clear-auth" style="display:none">删除当前账号</button>
             </div>
           </div>
           <div id="captcha-element"></div>
@@ -261,7 +275,7 @@
             <textarea id="in-token" placeholder="粘贴 ACCESS_TOKEN 或 ticket=..."></textarea>
           </div>
           <div class="row" style="justify-content:flex-end">
-            <button class="btn btn-primary" id="btn-import-token">验证并导入 Token</button>
+            <button class="btn btn-primary" id="btn-import-token">验证并导入账号</button>
           </div>
         </div>
       </section>
@@ -296,6 +310,77 @@
           <button class="btn" id="btn-ka-toggle">暂停保活</button>
           <button class="btn btn-ok" id="btn-ka-now">💓 立即心跳</button>
           <button class="btn" id="btn-ka-ensure">⚡ 立即拉起 (ensure)</button>
+        </div>
+      </section>
+
+      <!-- 2.1 云电脑自定义命令 -->
+      <section class="card col-12">
+        <div class="card-hd">
+          <div class="card-title">💻 云电脑自定义命令</div>
+          <span class="badge b-muted" id="cmd-badge">未执行</span>
+        </div>
+        <div class="hint" id="cmd-target">
+          通过 Nuwax 终端通道在当前保活的云电脑会话中执行；非交互执行（stdin=/dev/null），后台常驻进程请用 nohup/setsid 自行脱离终端。
+        </div>
+        <div class="field">
+          <label class="fl">命令（支持多行脚本；默认超时 30 秒，最长 300 秒）</label>
+          <textarea id="cmd-input" placeholder="例如：ls -la /home/user&#10;或：nohup python3 app.py >/tmp/app.log 2>&1 &amp;"></textarea>
+        </div>
+        <div class="row" style="justify-content:space-between">
+          <div class="field" style="min-width:120px;max-width:150px">
+            <label class="fl">超时（秒）</label>
+            <input type="number" id="cmd-timeout" min="1" max="300" value="30" />
+          </div>
+          <div class="row">
+            <button class="btn" id="btn-cmd-clear">清空输出</button>
+            <button class="btn btn-primary" id="btn-exec-cmd">▶ 执行命令</button>
+          </div>
+        </div>
+        <pre class="log-box cmd-output" id="cmd-output">尚无命令输出</pre>
+      </section>
+
+      <!-- 2.2 定时活动任务 -->
+      <section class="card col-12">
+        <div class="card-hd">
+          <div class="card-title">⏱️ 定时活动任务</div>
+          <span class="badge b-muted" id="act-badge">未启用</span>
+        </div>
+        <div class="hint">
+          按「间隔 ± 随机偏移」定时在当前保活云电脑会话中执行；自动活动模式只生成 pwd、ls、cd、id 等只读无害命令，用于保持云电脑活跃。
+        </div>
+        <div class="row">
+          <label class="chk"><input type="checkbox" id="act-enabled" /> 启用定时执行</label>
+          <div class="field" style="min-width:130px;max-width:170px">
+            <label class="fl">间隔（秒，最小 30）</label>
+            <input type="number" id="act-interval" min="30" max="86400" value="180" />
+          </div>
+          <div class="field" style="min-width:130px;max-width:170px">
+            <label class="fl">随机偏移 ±（秒）</label>
+            <input type="number" id="act-jitter" min="0" max="3600" value="30" />
+          </div>
+          <div class="field" style="min-width:120px;max-width:150px">
+            <label class="fl">单次超时（秒）</label>
+            <input type="number" id="act-timeout" min="5" max="300" value="30" />
+          </div>
+          <div class="field" style="min-width:170px;max-width:230px">
+            <label class="fl">执行内容</label>
+            <select id="act-mode">
+              <option value="activity">自动活动命令（只读）</option>
+              <option value="custom">仅自定义命令</option>
+              <option value="both">自动活动 + 自定义</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label class="fl">定时自定义命令（模式为「仅自定义命令 / 自动活动 + 自定义」时生效；支持多行）</label>
+          <textarea id="act-command" maxlength="8000" placeholder="例如：echo activity-ok >/tmp/nuwax-activity.txt（可选）"></textarea>
+        </div>
+        <div class="row" style="justify-content:space-between">
+          <div class="hint" id="act-detail">尚未启用</div>
+          <div class="row">
+            <button class="btn" id="btn-run-activity">▶ 立即执行一次</button>
+            <button class="btn btn-primary" id="btn-save-activity">💾 保存定时任务</button>
+          </div>
         </div>
       </section>
 
@@ -398,6 +483,8 @@
     const $ = (id) => document.getElementById(id);
     let toastTimer = null;
     let configDirty = false;
+    let lastActivityRunAt = null;
+    let lastAccountsSig = '';
     let tenantCfg = null;
     let aliyunScriptLoaded = false;
     let aliyunCaptchaInstance = null;
@@ -490,13 +577,29 @@
       $('pw-weekday').style.display = $('pw-mode').value === 'weekly' ? '' : 'none';
     });
 
-    ['cfg-refresh-sec', 'cfg-claim-time', 'cfg-cooldown', 'cfg-webhook', 'cfg-daily-relogin', 'cfg-catchup', 'cfg-notify-enabled', 'pw-enabled', 'pw-mode', 'pw-weekday', 'pw-time'].forEach((id) => {
+    ['cfg-refresh-sec', 'cfg-claim-time', 'cfg-cooldown', 'cfg-webhook', 'cfg-daily-relogin', 'cfg-catchup', 'cfg-notify-enabled', 'pw-enabled', 'pw-mode', 'pw-weekday', 'pw-time', 'act-enabled', 'act-interval', 'act-jitter', 'act-timeout', 'act-mode', 'act-command'].forEach((id) => {
       $(id).addEventListener('input', () => { configDirty = true; });
       $(id).addEventListener('change', () => { configDirty = true; });
     });
 
     $('sel-conv').addEventListener('change', () => {
       if ($('sel-conv').value) $('in-cid').value = $('sel-conv').value;
+    });
+
+    $('top-account-select').addEventListener('change', async () => {
+      const id = $('top-account-select').value;
+      if (!id) return;
+      try {
+        await api('/api/accounts/switch', 'POST', { id });
+        toast('已切换 Nuwax 账号', 'ok');
+        resetAccountUi();
+        await refreshStatus();
+        await refreshLogs();
+        await loadLastExec(false);
+      } catch (e) {
+        toast('切换账号失败：' + e.message, 'err');
+        await refreshStatus();
+      }
     });
 
     function fmtNum(v) {
@@ -507,15 +610,74 @@
       return String(s).replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
     }
 
+    function renderExecResult(r) {
+      const box = $('cmd-output');
+      if (!r) {
+        box.textContent = '尚无命令输出';
+        return;
+      }
+      const lines = [];
+      lines.push(`命令：${r.command || ''}`);
+      if (r.exit_code !== null && r.exit_code !== undefined) lines.push(`退出码：${r.exit_code}`);
+      if (r.timed_out) lines.push('状态：执行超时（已中断）');
+      if (r.error) lines.push(`错误：${r.error}`);
+      lines.push(`耗时：${r.duration_ms ?? '-'} ms` + (r.truncated ? '（输出已截断）' : ''));
+      lines.push(`目标 cId：${r.cid ?? '-'}`);
+      lines.push('--- 输出 ---');
+      lines.push(r.output && r.output.length ? r.output : '（无输出）');
+      box.textContent = lines.join('\n');
+    }
+
+    async function loadLastExec(fillInput = true) {
+      try {
+        const j = await api('/api/keepalive/exec/last');
+        if (!j.result) return;
+        if (fillInput && !$('cmd-input').value) $('cmd-input').value = j.result.command || '';
+        renderExecResult(j.result);
+      } catch {}
+    }
+
+    function resetAccountUi() {
+      lastAccountsSig = '';
+      lastActivityRunAt = null;
+      $('in-cid').value = '';
+      $('sel-conv').innerHTML = '<option value="">-- 点击右侧「拉取会话列表」选择 --</option>';
+      $('cmd-input').value = '';
+      $('cmd-output').textContent = '尚无命令输出';
+      configDirty = false;
+    }
+
     async function refreshStatus() {
       try {
         const s = await api('/api/status');
         // 顶部栏
         $('btn-logout').style.display = s.panel_auth_enabled ? '' : 'none';
-        $('btn-open-desktop').href = (s.keepalive && s.keepalive.desktop_url) || s.api_base || 'https://agent.nuwax.com';
+        $('btn-open-console').href = (s.keepalive && s.keepalive.console_url) || `${s.api_base || 'https://agent.nuwax.com'}/home`;
+        $('btn-open-desktop').href = '/api/keepalive/desktop';
 
         // 鉴权卡片
         const a = s.auth || {};
+        const accounts = Array.isArray(a.accounts) ? a.accounts : [];
+        const selAccount = $('top-account-select');
+        const accountsSig = accounts
+          .map((x) => [x.id, x.active ? 1 : 0, x.ok ? 1 : 0, x.user_name || '', x.account_masked || ''].join('|'))
+          .join(';');
+        if (accountsSig !== lastAccountsSig) {
+          lastAccountsSig = accountsSig;
+          selAccount.innerHTML = accounts.length
+            ? accounts
+                .map((x) => {
+                  const label = x.user_name
+                    ? `${x.user_name}${x.account_masked ? ' · ' + x.account_masked : ''}`
+                    : x.account_masked || x.id;
+                  return `<option value="${escapeHtml(x.id)}">${x.active ? '● ' : ''}${escapeHtml(label)}${x.ok ? '' : '（未登录）'}</option>`;
+                })
+                .join('')
+            : '<option value="">暂无已保存账号</option>';
+        }
+        selAccount.style.display = accounts.length ? '' : 'none';
+        if (accounts.length) selAccount.value = a.active_account_id || (accounts.find((x) => x.active) || {}).id || '';
+
         $('top-auth-badge').textContent = a.ok ? `已登录：${a.user_name || a.account_masked || 'Nuwax'}` : '未登录 Nuwax';
         $('top-auth-badge').className = 'badge ' + (a.ok ? 'b-ok' : 'b-warn');
         $('auth-badge').textContent = a.ok ? '凭据有效' : '待登录';
@@ -523,8 +685,9 @@
         $('auth-user').textContent = a.user_name || a.account_masked || '-';
         $('auth-source').textContent = a.source === 'password-login' ? '账密登录' : a.source === 'manual-token' ? '手动 Token' : (a.source || '-');
         $('auth-exp').textContent = a.days_left ? `${a.expires_text}（剩 ${a.days_left} 天）` : (a.expires_text || '-');
+        $('auth-accounts').textContent = `${a.account_count ?? accounts.length} 个`;
         $('btn-relogin').style.display = a.has_password ? '' : 'none';
-        $('btn-clear-auth').style.display = a.ok || a.has_password ? '' : 'none';
+        $('btn-clear-auth').style.display = a.ok || a.has_password || accounts.length ? '' : 'none';
         if (a.error) {
           $('auth-err').style.display = '';
           $('auth-err').textContent = a.error;
@@ -560,6 +723,76 @@
           $('ka-err').textContent = k.last_error;
         } else {
           $('ka-err').style.display = 'none';
+        }
+
+        // 自定义命令卡片
+        const tm = s.terminal || {};
+        const lastCmd = tm.last;
+        if (tm.running) {
+          $('cmd-badge').textContent = '执行中…';
+          $('cmd-badge').className = 'badge b-warn';
+        } else if (lastCmd) {
+          if (lastCmd.timed_out) {
+            $('cmd-badge').textContent = '上次超时';
+            $('cmd-badge').className = 'badge b-warn';
+          } else if (lastCmd.ok) {
+            $('cmd-badge').textContent = '上次成功';
+            $('cmd-badge').className = 'badge b-ok';
+          } else {
+            $('cmd-badge').textContent = `上次退出码 ${lastCmd.exit_code ?? '异常'}`;
+            $('cmd-badge').className = 'badge b-err';
+          }
+        } else {
+          $('cmd-badge').textContent = '未执行';
+          $('cmd-badge').className = 'badge b-muted';
+        }
+        const cmdTarget = tm.cid ? `保活目标 cId=${tm.cid}` : '尚未绑定保活 cId';
+        const lastNote = lastCmd
+          ? ` ｜ 上次：${lastCmd.command}${lastCmd.exit_code !== null && lastCmd.exit_code !== undefined ? `（退出码 ${lastCmd.exit_code}）` : lastCmd.timed_out ? '（超时）' : ''}`
+          : '';
+        $('cmd-target').textContent =
+          `${cmdTarget} ｜ 通过 Nuwax 终端通道非交互执行（stdin=/dev/null），后台常驻进程请用 nohup/setsid 自行脱离终端。${lastNote}`;
+
+        // 定时活动任务卡片
+        const act = s.activity || {};
+        if (act.running) {
+          $('act-badge').textContent = '执行中…';
+          $('act-badge').className = 'badge b-warn';
+        } else if (act.enabled) {
+          $('act-badge').textContent = '已启用';
+          $('act-badge').className = 'badge b-ok';
+        } else {
+          $('act-badge').textContent = '未启用';
+          $('act-badge').className = 'badge b-muted';
+        }
+        const actModeText = { activity: '自动活动命令', custom: '自定义命令', both: '自动活动 + 自定义' }[act.mode] || act.mode || '-';
+        const actParts = [];
+        if (!k.cid) actParts.push('尚未绑定保活 cId');
+        actParts.push(`配置：每 ${act.interval_sec ?? '-'} 秒 ±${act.jitter_sec ?? '-'} 秒，单次超时 ${act.timeout_sec ?? '-'} 秒，${actModeText}`);
+        if (act.enabled) {
+          actParts.push(
+            k.cid
+              ? `下次执行：${act.next_run || '-'}${act.next_delay_sec !== null && act.next_delay_sec !== undefined ? `（约 ${act.next_delay_sec} 秒后）` : ''}`
+              : '尚未绑定保活 cId，定时触发时会跳过执行',
+          );
+        } else {
+          actParts.push('定时执行未启用');
+        }
+        const lastAct = act.last_run;
+        if (lastAct) {
+          const tag = lastAct.timed_out ? '超时' : lastAct.ok ? '成功' : '失败';
+          actParts.push(
+            `上次[${lastAct.source || '定时'}]：${tag}` +
+              `${lastAct.exit_code !== null && lastAct.exit_code !== undefined ? `，退出码 ${lastAct.exit_code}` : ''}` +
+              `，${lastAct.command || '-'}` +
+              `${lastAct.error ? `；${lastAct.error}` : ''}`,
+          );
+        }
+        $('act-detail').textContent = actParts.join(' ｜ ');
+        const actRunAt = lastAct && lastAct.at;
+        if (actRunAt) {
+          if (lastActivityRunAt && actRunAt !== lastActivityRunAt) loadLastExec(false);
+          lastActivityRunAt = actRunAt;
         }
 
         // 积分卡片
@@ -598,6 +831,12 @@
           $('pw-weekday').value = String(pw.weekday ?? 0);
           $('pw-weekday').style.display = (pw.mode === 'weekly') ? '' : 'none';
           $('pw-time').value = pw.time || '04:30';
+          $('act-enabled').checked = !!act.enabled;
+          $('act-interval').value = act.interval_sec || 180;
+          $('act-jitter').value = act.jitter_sec ?? 30;
+          $('act-timeout').value = act.timeout_sec || 30;
+          $('act-mode').value = act.mode || 'activity';
+          $('act-command').value = act.command || '';
         }
       } catch (e) {
         console.error(e);
@@ -663,6 +902,7 @@
         }
         $('in-password').value = '';
         toast('Nuwax 登录成功，已开始拉取积分与保活！', 'ok');
+        resetAccountUi();
         await refreshStatus();
         await refreshLogs();
       } catch (e) {
@@ -670,7 +910,7 @@
         await refreshLogs();
       } finally {
         btn.disabled = false;
-        btn.textContent = '登录获取凭据';
+        btn.textContent = '登录并保存账号';
       }
     });
 
@@ -682,7 +922,8 @@
       try {
         await api('/api/auth/token', 'POST', { token });
         $('in-token').value = '';
-        toast('Token 验证通过并已导入！', 'ok');
+        toast('Token 验证通过，账号已导入并切换！', 'ok');
+        resetAccountUi();
         await refreshStatus();
         await refreshLogs();
       } catch (e) {
@@ -704,11 +945,17 @@
     });
 
     $('btn-clear-auth').addEventListener('click', async () => {
-      if (!confirm('确认清除已保存的 Nuwax Token 和加密密码吗？')) return;
-      await api('/api/auth/clear', 'POST');
-      toast('已清除凭据', 'ok');
-      await refreshStatus();
-      await refreshLogs();
+      if (!confirm('确认删除当前 Nuwax 账号吗？若还有其它已保存账号会自动切换。')) return;
+      try {
+        await api('/api/auth/clear', 'POST');
+        toast('已删除当前账号', 'ok');
+        resetAccountUi();
+        await refreshStatus();
+        await refreshLogs();
+        await loadLastExec(false);
+      } catch (e) {
+        toast('删除账号失败：' + e.message, 'err');
+      }
     });
 
     $('btn-fetch-conv').addEventListener('click', async () => {
@@ -716,7 +963,7 @@
         const j = await api('/api/conversations');
         const sel = $('sel-conv');
         sel.innerHTML = '<option value="">-- 请选择要保活的云电脑会话 --</option>' +
-          (j.list || []).map((x) => `<option value="${escapeHtml(x.cId)}" data-topic="${escapeHtml(x.topic)}">[${escapeHtml(x.cId)}] ${escapeHtml(x.topic)}</option>`).join('');
+          (j.list || []).map((x) => `<option value="${escapeHtml(x.cId)}" data-topic="${escapeHtml(x.topic)}" data-agent-id="${escapeHtml(x.agentId || '')}">[${escapeHtml(x.cId)}] ${escapeHtml(x.topic)}</option>`).join('');
         toast(`已拉取 ${(j.list || []).length} 个会话`, 'ok');
       } catch (e) {
         toast('拉取会话失败：' + e.message, 'err');
@@ -727,8 +974,9 @@
       const cId = $('in-cid').value.trim();
       const opt = $('sel-conv').selectedOptions[0];
       const topic = (opt && opt.value === cId && opt.dataset.topic) || '';
+      const agentId = (opt && opt.value === cId && opt.dataset.agentId) || '';
       try {
-        await api('/api/keepalive/select', 'POST', { cId, topic });
+        await api('/api/keepalive/select', 'POST', { cId, topic, agentId });
         toast('已绑定保活目标 cId=' + (cId || '(空)'), 'ok');
         await refreshStatus();
         await refreshLogs();
@@ -763,6 +1011,69 @@
       }
       await refreshStatus();
       await refreshLogs();
+    });
+
+    $('btn-exec-cmd').addEventListener('click', async () => {
+      const command = $('cmd-input').value;
+      if (!command.trim()) return toast('请输入要执行的命令', 'err');
+      const sec = Math.max(1, Math.min(300, Number($('cmd-timeout').value) || 30));
+      const btn = $('btn-exec-cmd');
+      btn.disabled = true;
+      btn.textContent = '执行中…';
+      $('cmd-badge').textContent = '执行中…';
+      $('cmd-badge').className = 'badge b-warn';
+      $('cmd-output').textContent = '正在连接云电脑终端并执行命令…';
+      try {
+        const j = await api('/api/keepalive/exec', 'POST', { command, timeoutMs: sec * 1000 });
+        renderExecResult(j.result);
+        if (j.result && j.result.ok) {
+          toast(`命令执行成功（退出码 0，耗时 ${j.result.duration_ms} ms）`, 'ok');
+        } else if (j.result && j.result.timed_out) {
+          toast('命令执行超时，已中断', 'err');
+        } else if (j.result && j.result.error) {
+          toast('执行异常：' + j.result.error, 'err');
+        } else {
+          toast(`命令执行结束（退出码 ${j.result && j.result.exit_code}）`, 'err');
+        }
+      } catch (e) {
+        $('cmd-output').textContent = '执行失败：' + e.message;
+        toast('执行失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '▶ 执行命令';
+        await refreshStatus();
+        await refreshLogs();
+      }
+    });
+
+    $('btn-cmd-clear').addEventListener('click', () => {
+      $('cmd-output').textContent = '尚无命令输出';
+    });
+
+    $('btn-save-activity').addEventListener('click', () => saveConfig().catch((e) => toast(e.message, 'err')));
+
+    $('btn-run-activity').addEventListener('click', async () => {
+      const btn = $('btn-run-activity');
+      btn.disabled = true;
+      btn.textContent = '执行中…';
+      $('act-badge').textContent = '执行中…';
+      $('act-badge').className = 'badge b-warn';
+      try {
+        const j = await api('/api/activity/run-now', 'POST');
+        if (j.result) {
+          renderExecResult(j.result);
+          if (j.result.ok) toast('定时任务执行成功', 'ok');
+          else if (j.result.timed_out) toast('定时任务执行超时，已中断', 'err');
+          else toast('定时任务执行结束：' + (j.result.error || `退出码 ${j.result.exit_code}`), 'err');
+        }
+      } catch (e) {
+        toast('定时任务执行失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '▶ 立即执行一次';
+        await refreshStatus();
+        await refreshLogs();
+      }
     });
 
     $('btn-restart-pod').addEventListener('click', async () => {
@@ -819,6 +1130,14 @@
           enabled: $('cfg-notify-enabled').checked,
           cooldownMin: Number($('cfg-cooldown').value) || 30,
         },
+        activity: {
+          enabled: $('act-enabled').checked,
+          interval_sec: Number($('act-interval').value) || 180,
+          jitter_sec: Number.isFinite(Number($('act-jitter').value)) ? Number($('act-jitter').value) : 30,
+          timeout_sec: Number($('act-timeout').value) || 30,
+          mode: $('act-mode').value || 'activity',
+          command: $('act-command').value,
+        },
       };
       const wh = $('cfg-webhook').value.trim();
       if (wh) payload.notify.wecomWebhook = wh;
@@ -849,6 +1168,7 @@
 
     refreshStatus();
     refreshLogs();
+    loadLastExec();
     setInterval(() => { refreshStatus(); refreshLogs(); }, 5000);
   </script>
 </body>

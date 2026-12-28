@@ -13,6 +13,8 @@ const Login = require('./lib/login');
 const Auth = require('./lib/auth');
 const Api = require('./lib/api');
 const KeepAlive = require('./lib/keepalive');
+const PodTerminal = require('./lib/terminal');
+const ActivityPlan = require('./lib/activity');
 const Scheduler = require('./lib/scheduler');
 const PowerPlan = require('./lib/power');
 
@@ -37,6 +39,14 @@ const DEFAULT_CONFIG = {
     cId: '',
     topic: '',
     appStage: '',
+  },
+  activity: {
+    enabled: false,
+    interval_sec: 180,
+    jitter_sec: 30,
+    timeout_sec: 30,
+    mode: 'activity',
+    command: '',
   },
   points: {
     claim_time: '08:05',
@@ -69,6 +79,7 @@ function loadConfig() {
     ...saved,
     auth: { ...DEFAULT_CONFIG.auth, ...(saved.auth || {}) },
     keepalive: { ...DEFAULT_CONFIG.keepalive, ...(saved.keepalive || {}) },
+    activity: { ...DEFAULT_CONFIG.activity, ...(saved.activity || {}) },
     points: { ...DEFAULT_CONFIG.points, ...(saved.points || {}) },
     power: { restart_plan: { ...DEFAULT_CONFIG.power.restart_plan, ...((saved.power && saved.power.restart_plan) || {}) } },
     notify: { ...DEFAULT_CONFIG.notify, ...(saved.notify || {}) },
@@ -91,15 +102,64 @@ const login = new Login(DATA_DIR, config, log);
 const auth = new Auth(config, log, login, notifier);
 const api = new Api(auth, config, log);
 const keepalive = new KeepAlive(auth, api, config, log, notifier);
+const terminal = new PodTerminal(api, keepalive, config, log, notifier);
+const activity = new ActivityPlan(terminal, keepalive, config, log);
 const scheduler = new Scheduler(auth, api, config, log, notifier, DATA_DIR);
 const powerPlan = new PowerPlan(keepalive, config, log);
 
 // Token 就绪或刷新时联动各业务模块
 auth.onToken((tok) => {
   api.bindToken(tok);
+  keepalive.stop(false);
+  const target = typeof auth.activeTarget === 'function' ? auth.activeTarget() : keepalive.target();
+  keepalive.applyTarget(target);
+  if (!tok) {
+    keepalive.clearSession();
+    activity.stop();
+    scheduler.stop();
+    return;
+  }
   keepalive.start();
+  activity.start();
   scheduler.start();
+  keepalive.ensureAgentId().catch(() => {});
 });
+
+// 生成云电脑临时访问链接（调用 Nuwax 官方桌面分享接口，拿到 sk 后可直接打开 noVNC，无需浏览器另行登录 Nuwax）
+let desktopShareCache = { key: '', url: '', expireAt: 0 };
+async function desktopOpenUrl() {
+  const cId = keepalive.cId;
+  const base = api.baseUrl();
+  if (!cId) return `${base}/home`;
+  const fallback = keepalive.desktopUrl();
+  if (!/^\d+$/.test(cId) || !api.token) return fallback;
+  const cacheKey = `${auth.activeId || ''}:${cId}:${base}`;
+  if (
+    desktopShareCache.key === cacheKey &&
+    desktopShareCache.url &&
+    Date.now() < desktopShareCache.expireAt - 5 * 60 * 1000
+  ) {
+    return desktopShareCache.url;
+  }
+  try {
+    const expireSeconds = 24 * 3600;
+    const content = `/computer/desktop/${encodeURIComponent(cId)}/vnc.html?resize=scale&autoconnect=true&reconnect=true&reconnect_delay=500`;
+    const r = await api.req('POST', '/api/agent/conversation/share', {
+      body: { conversationId: Number(cId), type: 'DESKTOP', content, expireSeconds },
+      timeoutMs: 15000,
+    });
+    const d = r.data || {};
+    const shareKey = d.shareKey || d.key || '';
+    if (!shareKey) throw new Error('Nuwax 未返回桌面分享标识');
+    const url = `${base}${content}&sk=${encodeURIComponent(shareKey)}`;
+    desktopShareCache = { key: cacheKey, url, expireAt: Date.now() + expireSeconds * 1000 };
+    log.info('KeepAlive', `已生成云电脑临时访问链接（有效期 ${Math.round(expireSeconds / 3600)} 小时）`);
+    return url;
+  } catch (e) {
+    log.warn('KeepAlive', `生成云电脑临时访问链接失败，回退为直连地址：${e.message}`);
+    return fallback;
+  }
+}
 
 function readJsonBody(req, maxBytes = 64 * 1024) {
   return new Promise((resolve, reject) => {
@@ -194,6 +254,7 @@ const server = http.createServer(async (req, res) => {
   // ---------- 控制台 API ----------
   try {
     if (req.method === 'GET' && pathname === '/api/status') {
+      if (keepalive.cId && !keepalive.agentId) keepalive.ensureAgentId().catch(() => {});
       return sendJson(res, 200, {
         ok: true,
         api_base: api.baseUrl(),
@@ -203,6 +264,8 @@ const server = http.createServer(async (req, res) => {
         credits: api.creditsSnapshot(),
         scheduler: scheduler.status(),
         keepalive: keepalive.status(),
+        terminal: terminal.status(),
+        activity: activity.status(),
         power: powerPlan.status(),
         notify: {
           enabled: !!(config.notify && config.notify.enabled),
@@ -231,9 +294,11 @@ const server = http.createServer(async (req, res) => {
         const r = await auth.loginAndStore(body.account, body.password, {
           remember: body.remember !== false,
           captchaVerifyParam: body.captchaVerifyParam || '',
+          verifyFn: (tok) => api.getLoginInfo(tok),
         });
-        await api.getLoginInfo().catch(() => {});
         await api.refreshCredits().catch(() => {});
+        terminal.reset();
+        activity.reset();
         return sendJson(res, 200, { ok: true, auth: auth.status(), data: r });
       } catch (e) {
         log.error('Login', `登录失败（${body.account || '-'}）：${e.message}`);
@@ -246,24 +311,42 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const r = await auth.importToken(body.token, (tok) => api.getLoginInfo(tok));
       await api.refreshCredits().catch(() => {});
+      terminal.reset();
+      activity.reset();
       return sendJson(res, 200, { ok: true, auth: auth.status(), data: r });
     }
 
     // 立即使用已保存账号密码重登
     if (req.method === 'POST' && pathname === '/api/auth/relogin') {
-      const r = await auth.reloginSaved();
-      await api.getLoginInfo().catch(() => {});
+      const r = await auth.reloginSaved({ verifyFn: (tok) => api.getLoginInfo(tok) });
       await api.refreshCredits().catch(() => {});
       return sendJson(res, 200, { ok: true, auth: auth.status(), data: r });
     }
 
-    // 清除凭据
+    // 删除当前账号（若仍有其它已保存账号则自动切换到下一个）
     if (req.method === 'POST' && pathname === '/api/auth/clear') {
-      keepalive.stop(false);
-      scheduler.stop();
-      api.bindToken(null);
-      await auth.clearLogin();
-      return sendJson(res, 200, { ok: true });
+      const r = auth.clearLogin();
+      terminal.reset();
+      activity.reset();
+      return sendJson(res, 200, { ok: true, auth: r });
+    }
+
+    // 切换已保存的 Nuwax 账号
+    if (req.method === 'POST' && pathname === '/api/accounts/switch') {
+      const body = await readJsonBody(req);
+      if (auth.activeId && typeof auth.setActiveTarget === 'function') {
+        auth.setActiveTarget(keepalive.target());
+      }
+      const r = auth.switchAccount(body.id);
+      terminal.reset();
+      activity.reset();
+      return sendJson(res, 200, {
+        ok: true,
+        auth: r,
+        keepalive: keepalive.status(),
+        terminal: terminal.status(),
+        activity: activity.status(),
+      });
     }
 
     // 拉取 Nuwax 会话列表（用于选择保活目标 cId）
@@ -289,8 +372,37 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && pathname === '/api/keepalive/select') {
       const body = await readJsonBody(req);
-      const st = keepalive.setTarget(body.cId, body.topic || '', body.appStage || '');
+      const st = keepalive.setTarget(body.cId, body.topic || '', body.appStage || '', body.agentId || '');
       return sendJson(res, 200, { ok: true, keepalive: st });
+    }
+
+    // 在保活目标云电脑会话中执行自定义命令（经 Nuwax 终端通道）
+    if (req.method === 'POST' && pathname === '/api/keepalive/exec') {
+      const body = await readJsonBody(req, 128 * 1024);
+      try {
+        const result = await terminal.exec(body.command, { timeoutMs: body.timeoutMs });
+        return sendJson(res, 200, { ok: true, result });
+      } catch (e) {
+        return sendJson(res, e.status || 400, { ok: false, error: e.message });
+      }
+    }
+
+    if (req.method === 'GET' && pathname === '/api/keepalive/exec/last') {
+      return sendJson(res, 200, { ok: true, result: terminal.getLastResult() });
+    }
+
+    // 打开云电脑：302 跳转到带临时 sk 的 noVNC 地址
+    if (req.method === 'GET' && pathname === '/api/keepalive/desktop') {
+      const url = await desktopOpenUrl();
+      res.writeHead(302, { location: url, 'cache-control': 'no-store' });
+      res.end();
+      return;
+    }
+
+    // 定时活动任务：立即执行一次
+    if (req.method === 'POST' && pathname === '/api/activity/run-now') {
+      const r = await activity.runOnce('面板手动');
+      return sendJson(res, 200, { ok: true, result: r, activity: activity.status() });
     }
 
     // 电源管理：重启云电脑
@@ -319,8 +431,16 @@ const server = http.createServer(async (req, res) => {
       if (body.keepalive) {
         if (body.keepalive.refreshSec !== undefined) keepalive.updateInterval(body.keepalive.refreshSec);
         if (body.keepalive.cId !== undefined) {
-          keepalive.setTarget(body.keepalive.cId, body.keepalive.topic ?? keepalive.topic, body.keepalive.appStage ?? keepalive.appStage);
+          keepalive.setTarget(
+            body.keepalive.cId,
+            body.keepalive.topic ?? keepalive.topic,
+            body.keepalive.appStage ?? keepalive.appStage,
+            body.keepalive.agentId ?? keepalive.agentId,
+          );
         }
+      }
+      if (body.activity && typeof body.activity === 'object') {
+        activity.setConfig(body.activity);
       }
       if (body.points) {
         if (/^\d{2}:\d{2}$/.test(String(body.points.claim_time || ''))) config.points.claim_time = body.points.claim_time;
@@ -384,6 +504,7 @@ const PORT = Number(process.env.PORT || config.port || 8591);
 process.on('SIGTERM', () => {
   log.info('System', '收到 SIGTERM，正在优雅关闭…');
   keepalive.stop(false);
+  activity.stop();
   scheduler.stop();
   powerPlan.stop();
   server.close(() => process.exit(0));
